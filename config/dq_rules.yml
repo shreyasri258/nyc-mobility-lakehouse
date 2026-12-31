@@ -1,0 +1,146 @@
+# config/dq_rules.yml: data quality rules applied in silver (Phase 2)
+#
+#   severity: error -> row goes to silver.trips_quarantine with the failed rule names
+#   severity: warn  -> row is kept in silver.trips; rule name recorded in dq_warnings
+#
+# Expressions use SILVER column names, computed before validation:
+#   pickup_ts, dropoff_ts, pu_location_id, do_location_id, trip_distance,
+#   fare_amount, tip_amount, total_amount, passenger_count, payment_type,
+#   ratecode_id, duration_min, avg_speed_mph, source_month (YYYY-MM)
+
+
+rules:
+  # --- Time 
+  - id: DQ-01
+    name: dropoff_before_pickup
+    severity: error
+    fails_when: "dropoff_ts < pickup_ts"
+    reason: "Impossible trip. Green 2025: 200-300 rows/month, avg fare about $5."
+
+  # Equal timestamps were split out of DQ-01. Yellow rows with dropoff = pickup grew from
+  # ~1,000/month (2024) to 68,352 (Jun 2025); in 2025 ~97% have distance and ~$16 average fare.
+  # They are real trips with a missing dropoff time: kept for demand and revenue,
+  # excluded from duration and speed (duration_min is NULL for them).
+  - id: DQ-17
+    name: dropoff_time_missing
+    severity: warn
+    fails_when: "dropoff_ts = pickup_ts"
+    reason: "Dropoff time equals pickup time; trip kept, duration and speed unknown."
+
+  - id: DQ-02
+    name: duration_under_1_min
+    severity: error
+    fails_when: "duration_min < 1"
+    reason: "Cancelled or test meter starts; distort fare and speed averages."
+
+  - id: DQ-03
+    name: duration_over_240_min
+    severity: error
+    fails_when: "duration_min > 240"
+    reason: "Meter left running."
+
+  - id: DQ-04
+    name: pickup_outside_month
+    severity: error
+    fails_when: >-
+      pickup_ts < to_date(concat(source_month, '-01')) - INTERVAL 1 DAY
+      OR pickup_ts >= add_months(to_date(concat(source_month, '-01')), 1) + INTERVAL 1 DAY
+    reason: "Stray timestamp (device clock); would create phantom days."
+
+  # --- Distance and speed 
+  - id: DQ-05
+    name: distance_not_positive
+    severity: error
+    fails_when: "trip_distance <= 0"
+    reason: "No movement recorded; revenue per mile and speed undefined."
+
+  - id: DQ-06
+    name: distance_over_100_mi
+    severity: error
+    fails_when: "trip_distance > 100"
+    reason: "Implausible for a city taxi trip."
+
+  - id: DQ-07
+    name: speed_over_80_mph
+    severity: error
+    fails_when: "avg_speed_mph > 80"
+    reason: "Physically implausible in NYC traffic."
+
+  # --- Money 
+  
+  - id: DQ-08a
+    name: negative_amount_reversal
+    severity: error
+    fails_when: "(fare_amount < 0 OR total_amount < 0) AND has_positive_twin"
+    reason: "Refund/dispute/void entry offsetting a real trip; the original trip stays in silver flagged by DQ-18."
+
+  - id: DQ-08b
+    name: negative_amount_standalone
+    severity: error
+    fails_when: "(fare_amount < 0 OR total_amount < 0) AND NOT has_positive_twin"
+    reason: "Negative record with no matching trip (mostly payment type 0); not a trip."
+
+  - id: DQ-18
+    name: trip_reversed
+    severity: warn
+    fails_when: "has_reversal"
+    reason: "Trip later refunded, disputed or voided; counts for demand, gold nets it out of revenue."
+
+  # --- Location
+  - id: DQ-10a
+    name: pickup_zone_invalid
+    severity: error
+    fails_when: "pu_location_id IS NULL OR pu_location_id NOT BETWEEN 1 AND 265"
+    reason: "Zone ID missing or not in the TLC lookup."
+
+  - id: DQ-11a
+    name: dropoff_zone_invalid
+    severity: error
+    fails_when: "do_location_id IS NULL OR do_location_id NOT BETWEEN 1 AND 265"
+    reason: "Zone ID missing or not in the TLC lookup."
+
+  - id: DQ-10b
+    name: pickup_zone_unknown
+    severity: warn
+    fails_when: "pu_location_id = 264"
+    reason: "Location not captured; trip valid but cannot be mapped."
+
+  - id: DQ-11b
+    name: dropoff_zone_unknown
+    severity: warn
+    fails_when: "do_location_id = 264"
+    reason: "Location not captured; trip valid but cannot be mapped."
+
+  # Zone 265 (Outside of NYC) is a valid destination: no rule.
+  # Confirmed: 0 out-of-range zone IDs in 18 months. Zone 264: yellow 167,084 pickups / 246,834 dropoffs.
+
+  # --- Driver-entered fields
+  - id: DQ-12
+    name: driver_fields_missing
+    severity: warn
+    fails_when: "passenger_count IS NULL AND ratecode_id IS NULL"
+    reason: "Record sent without passenger count, rate code or payment detail. Trip valid; excluded from tip and rate-code analysis."
+
+  - id: DQ-13
+    name: passenger_count_0_or_gt6
+    severity: warn
+    fails_when: "passenger_count = 0 OR passenger_count > 6"
+    reason: "Driver-entered, often left at 0."
+
+  - id: DQ-14
+    name: payment_type_invalid
+    severity: warn
+    fails_when: "payment_type NOT BETWEEN 0 AND 6"
+    reason: "Payment code outside the TLC dictionary (nulls covered by DQ-12)."
+
+  - id: DQ-15
+    name: ratecode_unknown
+    severity: warn
+    fails_when: "ratecode_id NOT IN (1, 2, 3, 4, 5, 6)"
+    reason: "Mostly code 99 (unknown): yellow 730,787 rows (nulls covered by DQ-12)."
+
+  - id: DQ-16
+    name: tip_exceeds_fare
+    severity: warn
+    fails_when: "tip_amount > fare_amount AND fare_amount > 0"
+    reason: "Unusual but possible; flag for tip-rate analysis."
